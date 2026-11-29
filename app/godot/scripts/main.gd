@@ -145,6 +145,12 @@ const PlaybackMenuDepth := preload("res://scripts/playback_menu_depth.gd")
 const ScreenAdjustmentGrid := preload("res://scripts/screen_adjustment_grid.gd")
 const MonoMenuCapture := preload("res://scripts/mono_menu_capture.gd")
 var mono_menu_capture: Node
+var dream_pro_projection_menus := false
+
+static func _is_dream_pro() -> bool:
+	if not OS.has_feature("android"): return false
+	var model := OS.get_model_name().to_lower().replace("_", "-").replace(" ", "-")
+	return OS.has_feature("qiyu_dream_pro") or model in ["iqiyi-a7-p", "a7-p"]
 var _playback_menu_depth_applied := PlaybackMenuDepth.DEFAULT
 const PhotoMagazineControls := preload("res://scripts/photo_magazine_controls.gd")
 var photo_magazine_controls: Node3D
@@ -738,7 +744,10 @@ func _ready() -> void:
 	# QIYU's Monado composites any extra layer through a scratch image at its recommended 1440 view
 	# size before distortion, and has no layer filter settings: quad menus are resampled twice. In
 	# the eye buffer they ride the single-projection fast path at the raised QIYU render scale.
-	menu_composition.eye_buffer_only = QiyuController.runtime
+	# The Dream Pro community runtime can lack XR_QIYU_passthrough. Apply the menu
+	# policy before the composition menu creates a viewport or submits a layer.
+	dream_pro_projection_menus = not desktop and _is_dream_pro()
+	menu_composition.eye_buffer_only = QiyuController.runtime or dream_pro_projection_menus
 	menu_composition.configure(origin, camera, display, [recent_menu, video_menu, photo_menu, music_menu, scenery_menu], low_end_gpu)
 	menu_composition.register_companion(vr_passthrough_menu)
 	if not display.preview: book.layers.configure(origin, display, low_end_gpu)
@@ -780,8 +789,10 @@ func _ready() -> void:
 	menu_composition.register_companion(screen_rotation_control)
 	screen_edit_lock.setup()
 	hand_lock.setup()
-	mono_menu_capture = MonoMenuCapture.new(); add_child(mono_menu_capture)
-	mono_menu_capture.configure(camera, menu_composition, _mono_playback_menu, low_end_gpu)
+	if not dream_pro_projection_menus:
+		mono_menu_capture = MonoMenuCapture.new()
+		add_child(mono_menu_capture)
+		mono_menu_capture.configure(camera, menu_composition, _mono_playback_menu, low_end_gpu)
 	background = Background.new()
 	if not settings.has_section_key("appearance", "background"):
 		# New installs open in the attic; installs from before it keep the grand cinema they were given.
@@ -5354,7 +5365,7 @@ func _apply_memory_mode(plugin: Object) -> void:
 	if not plugin: return
 	if PlatformMethods.supports(plugin, "set_mpv_memory_saver"): plugin.set_mpv_memory_saver(memory_saver)
 	if video: video.alpha_copy_packed = memory_saver
-	var output_cap := Quality.output_width(Quality.load_output_choice(settings), low_end_gpu or memory_saver, QiyuController.runtime)
+	var output_cap := Quality.output_width(Quality.load_output_choice(settings), low_end_gpu or memory_saver, QiyuController.runtime or _is_dream_pro())
 	if video: video.output_cap = output_cap
 	plugin.set_mpv_output_width(output_cap)
 
@@ -5378,6 +5389,7 @@ func _library_settings() -> Dictionary:
 		ScreenAdjustmentGrid.MEDIA_KEY: ScreenAdjustmentGrid.load_media(settings),
 		"grid_in_3d_scenes": settings.get_value("ui", "grid_in_3d_scenes", false),
 		"qiyu": QiyuController.runtime,
+		"qiyu_output_auto": QiyuController.runtime or dream_pro_projection_menus,
 		"bar_transparency": float(settings.get_value("ui", "bar_transparency", 14.0)),
 		"library_backdrop": str(settings.get_value("ui", "library_backdrop", "slideshow")),
 		ServerPlayback.INTERVAL_KEY: ServerPlayback.load_interval(settings),

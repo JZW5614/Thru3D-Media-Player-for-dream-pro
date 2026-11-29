@@ -4972,8 +4972,8 @@ func _video_output_rows(settings: Dictionary) -> Array[Dictionary]:
 	hdr.title = I18n.t(HdrToSdr.TITLE)
 	entries.append(hdr)
 	var outputs: Array = []
-	for option in [[Quality.AUTO_OUTPUT, "Auto"], [0, "Original size"], [5760, "6K"], [4096, "4K"]]:
-		var hint: String = Quality.QIYU_OUTPUT_AUTO_HINT if option[0] == Quality.AUTO_OUTPUT and settings.get("qiyu", false) else Quality.OUTPUT_HINTS[option[0]]
+	for option in [[Quality.AUTO_OUTPUT, "Auto"], [0, "Original size"], [8192, "8K"], [5760, "6K"], [5120, "5K"], [4096, "4K"]]:
+		var hint: String = Quality.QIYU_OUTPUT_AUTO_HINT if option[0] == Quality.AUTO_OUTPUT and settings.get("qiyu_output_auto", false) else Quality.OUTPUT_HINTS[option[0]]
 		outputs.append({"value": option[0], "label": option[1], "hint": hint})
 	var output_row := _choice_row("Output resolution", "output_width", int(settings.get("output_width", Quality.AUTO_OUTPUT)), outputs, true)
 	output_row.info = Quality.OUTPUT_INFO; entries.append(output_row)

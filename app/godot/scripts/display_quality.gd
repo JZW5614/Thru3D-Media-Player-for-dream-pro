@@ -40,8 +40,8 @@ const SHARPNESS_INFO := "Edge sharpening for video and photos, independent of su
 const SHARPNESS_HINTS := ["No sharpening", "System normal sharpening; shader strength 0.2", "System quality sharpening; shader strength 0.6"]
 const OUTPUT_INFO := "Maximum decoded width for shader playback and Alpha on the compositor layer; plain compositor-layer playback ignores it."
 const OUTPUT_HINTS := {AUTO_OUTPUT: "4096 px with the memory saver or on Quest 2 / PICO Neo3 class GPUs, source width otherwise", 0: "Source width",
-	5760: "Max 5760 px wide", 4096: "Max 4096 px wide"}
-const QIYU_OUTPUT_AUTO_HINT := "Source width on QIYU"
+	8192: "Max 8192 px wide", 5760: "Max 5760 px wide", 5120: "Max 5120 px wide", 4096: "Max 4096 px wide"}
+const QIYU_OUTPUT_AUTO_HINT := "Max 4096 px wide"
 
 static func load_quality(settings: ConfigFile) -> int:
 	if settings.has_section_key("video", "display_quality"):
@@ -112,10 +112,10 @@ static func refresh_choices(low_end: bool) -> Array:
 
 static func load_output_choice(settings: ConfigFile) -> int:
 	var value := int(settings.get_value("video", "output_width", AUTO_OUTPUT))
-	return value if value == AUTO_OUTPUT or value in [0, 5760, 4096] else AUTO_OUTPUT
+	return value if value == AUTO_OUTPUT or value in [0, 8192, 5760, 5120, 4096] else AUTO_OUTPUT
 
 ## low_end: an XR2 Gen1 class GPU or the memory saver. QIYU has no compositor video layer, so every
-## video is shader-drawn: Auto keeps it at 4096 for frame rate and 5760 or the source width stay a choice
+## video is shader-drawn: Auto keeps it at 4096 for frame rate. Explicit choices stay available
 ## (user, 2026-11-25; 8K in the eye buffer ran 18-31 FPS on A091).
 static func output_width(choice: int, low_end: bool, qiyu: bool = false) -> int:
 	if choice != AUTO_OUTPUT: return choice

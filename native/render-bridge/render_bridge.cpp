@@ -1077,6 +1077,7 @@ struct Slot {
     std::vector<float> text_regions, text_weights; // immutable source UV protection for this colour token
     GLuint warp = 0;                 // 2D->3D stereo pair (2W x H) of this color
     bool opaque_cached = false, opaque_pending = false;
+    bool ordered_opaque = false, ordered_opaque_published = false;
     Phase phase = Phase::free;
     jlong token = 0;
 };
@@ -1096,10 +1097,16 @@ struct Bridge final {
     size_t slot_limit = 7;
     Slot* free_slot() {
         // Every capture path starts here; only an opaque texture capture adds reductions again.
-        for (size_t i = 0; i < std::min(slot_limit, slots.size()); ++i) if (slots[i].phase == Phase::free) { slots[i].level_count = 0; return &slots[i]; }
+        for (size_t i = 0; i < std::min(slot_limit, slots.size()); ++i) if (slots[i].phase == Phase::free) {
+            auto& slot = slots[i];
+            slot.level_count = 0;
+            slot.ordered_opaque = slot.ordered_opaque_published = false;
+            return &slot;
+        }
         return nullptr;
     }
     uint64_t copies = 0, opaque_copies = 0, opaque_uploads = 0, alpha_uploads = 0;
+    uint64_t ordered_opaque_publications = 0;
     uint64_t input_stages = 0, copy_pending_polls = 0, retire_pending_polls = 0, slot_exhaustions = 0;
     std::array<float, 4> content_rect{{0, 0, 1, 1}};
     bool zero_copy = false;
@@ -1191,9 +1198,11 @@ struct Bridge final {
         else if (layout == 2) glUniform4f(glGetUniformLocation(prog, "eye_rect"), 0.f, eye * 0.5f, 1.f, 0.5f);
         else glUniform4f(glGetUniformLocation(prog, "eye_rect"), 0.f, 0.f, 1.f, 1.f);
     }
+    bool on_owner_context() const {
+        return context != EGL_NO_CONTEXT && context == eglGetCurrentContext() && thread == std::this_thread::get_id();
+    }
     void current() const {
-        if (context == EGL_NO_CONTEXT || context != eglGetCurrentContext() || thread != std::this_thread::get_id())
-            throw std::runtime_error("Render bridge requires its owner GL thread/context");
+        if (!on_owner_context()) throw std::runtime_error("Render bridge requires its owner GL thread/context");
     }
     void allocate() {
         current(); drain_gl("bridge allocation"); State state;
@@ -1277,6 +1286,18 @@ struct Bridge final {
     }
     bool poll(Slot& slot) {
         if (!slot.fence) return slot.phase == Phase::held;
+        if (slot.ordered_opaque && slot.opaque_pending && on_owner_context()) {
+            if (slot.phase == Phase::copying) {
+                // Copy and shader sampling are submitted on the owner context. Hold onto
+                // the copy fence until its normal completion or owner-context retirement.
+                slot.phase = Phase::held;
+                slot.alpha_valid = slot.opaque_cached = true;
+                slot.ordered_opaque_published = true;
+                ++ordered_opaque_publications;
+                return true;
+            }
+            if (slot.phase == Phase::held) return true;
+        }
         const auto result = glClientWaitSync(slot.fence, 0, 0);
         if (result == GL_WAIT_FAILED) throw std::runtime_error("Render bridge fence failed");
         if (result != GL_ALREADY_SIGNALED && result != GL_CONDITION_SATISFIED) {
@@ -1285,16 +1306,21 @@ struct Bridge final {
             return false;
         }
         glDeleteSync(slot.fence); slot.fence = nullptr;
-        slot.phase = slot.phase == Phase::copying ? Phase::held : Phase::free;
-        if (slot.phase == Phase::free) release_decoder(slot);
+        slot.ordered_opaque_published = false;
+        if (slot.phase == Phase::copying) slot.phase = Phase::held;
+        else if (slot.phase == Phase::retiring) { slot.phase = Phase::free; release_decoder(slot); }
         if (slot.phase == Phase::held && slot.opaque_pending) {
             slot.alpha_valid = true;
             slot.opaque_cached = true;
         }
         return slot.phase == Phase::held;
     }
-    Slot& find(jlong token) {
-        for (auto& slot : slots) if (token > 0 && slot.token == token && slot.phase != Phase::free) return slot;
+    Slot& find(jlong token, bool for_ready_poll = false) {
+        for (auto& slot : slots) if (token > 0 && slot.token == token && slot.phase != Phase::free) {
+            if (slot.ordered_opaque_published && !for_ready_poll && !on_owner_context() && !poll(slot))
+                throw std::runtime_error("Ordered opaque texture is still pending in the owner GL context");
+            return slot;
+        }
         throw std::runtime_error("Render bridge lease stale/unknown");
     }
     jlong capture(const GLfloat* transform, jlong token) {
@@ -1367,6 +1393,8 @@ struct Bridge final {
             else stage_inputs(*free, content_rect.data(), free->scout_pbo);
             free->scout_staged = true;
         }
+        free->ordered_opaque = opaque && !borrow && !inputs && !scout && free->color != 0 &&
+            free->decoder_image == EGL_NO_IMAGE_KHR && free->decoder_texture == 0;
         return stage(*free, token, inputs, window ? window : content_rect.data());
     }
     // Each level samples the one above it once, between four texels: an exact 2x2 box for even sizes.
@@ -2702,7 +2730,7 @@ Java_org_vrpassthroughplayer_plugin_RenderBridgeNative_capture(JNIEnv* env, jcla
 }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_org_vrpassthroughplayer_plugin_RenderBridgeNative_ready(JNIEnv* env, jclass, jlong id, jlong token) {
-    try { std::lock_guard<std::mutex> guard(registry_mutex); auto& bridge = find(id); return bridge.poll(bridge.find(token)) ? JNI_TRUE : JNI_FALSE; }
+    try { std::lock_guard<std::mutex> guard(registry_mutex); auto& bridge = find(id); return bridge.poll(bridge.find(token, true)) ? JNI_TRUE : JNI_FALSE; }
     catch (const std::exception& e) { error(env, e.what()); return JNI_FALSE; }
 }
 extern "C" JNIEXPORT jlong JNICALL
@@ -2914,6 +2942,7 @@ Java_org_vrpassthroughplayer_plugin_RenderBridgeNative_stats(JNIEnv* env, jclass
         for (const auto& s : b.slots) phases[static_cast<size_t>(s.phase)]++;
         auto json = "{\"copies\":" + std::to_string(b.copies) + ",\"opaque_copies\":" + std::to_string(b.opaque_copies) + ",\"level_builds\":" + std::to_string(b.level_builds) +
             ",\"opaque_initial_uploads\":" + std::to_string(b.opaque_uploads) + ",\"regular_alpha_uploads\":" + std::to_string(b.alpha_uploads) +
+            ",\"ordered_opaque_publications\":" + std::to_string(b.ordered_opaque_publications) +
             ",\"input_stages\":" + std::to_string(b.input_stages) + ",\"copy_pending_polls\":" + std::to_string(b.copy_pending_polls) +
             ",\"retire_pending_polls\":" + std::to_string(b.retire_pending_polls) + ",\"slot_exhaustions\":" + std::to_string(b.slot_exhaustions) + ",\"borrowed_captures\":" + std::to_string(b.borrows) + ",\"decoder_captures\":" + std::to_string(b.decoder_captures) +
             ",\"zero_copy\":" + (b.zero_copy ? "true" : "false") + ",\"zero_copy_commits\":" + std::to_string(b.zero_copy_commits) +
@@ -2974,6 +3003,7 @@ Java_org_vrpassthroughplayer_plugin_RenderBridgeNative_retire(JNIEnv* env, jclas
         slot.alpha_valid = false;
         slot.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (!slot.fence) throw std::runtime_error("Render bridge release fence unavailable");
+        slot.ordered_opaque_published = false;
         slot.phase = Phase::retiring; glFlush();
     } catch (const std::exception& e) { error(env, e.what()); }
 }

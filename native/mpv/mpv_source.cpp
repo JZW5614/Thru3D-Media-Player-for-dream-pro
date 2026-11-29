@@ -210,6 +210,13 @@ bool slot_fence_complete(const Slot& slot) {
     return result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED;
 }
 
+thread_local bool in_acquire_jni = false;
+struct AcquireJniScope final {
+    const bool previous = in_acquire_jni;
+    AcquireJniScope() { in_acquire_jni = true; }
+    ~AcquireJniScope() { in_acquire_jni = previous; }
+};
+
 // MPV ordinary APIs belong exclusively to control_thread. Render APIs and all
 // producer GL operations belong exclusively to render_thread. Neither a callback
 // nor the render thread waits for a control-thread operation to return.
@@ -248,6 +255,7 @@ struct Source final {
     std::atomic<uint64_t> dimensions{0}, last_epoch{0}, epoch_floor{0};
     std::atomic<int> source_rotation{0}; // output-frame rotation; RGBA bakes it once, decoder images do not
     std::atomic<uint64_t> rendered{0}, skipped{0}, published{0}, acquired{0}, released{0};
+    std::atomic<uint64_t> ready_server_waits{0};
     std::atomic<uint64_t> superseded_decoder_images{0}, decoder_recycle_waits{0};
     std::atomic<uint64_t> producer_render_us{0}, producer_slow_renders{0}; // frame renders on the producer thread
     std::atomic<uint64_t> seeks_started{0}, seeks_completed{0}, invalid_frames{0};
@@ -1758,9 +1766,16 @@ struct Source final {
         for (auto& slot : slots) if (slot.phase == Phase::ready && slot.token > last_acquired_token &&
                                     slot.ticket.source_epoch >= epoch_floor.load() &&
                                     (slot.allow_repeat || slot.ticket.frame_id != last_acquired_id || slot.ticket.source_epoch != last_acquired_epoch)) {
-            if (slot_fence_complete(slot) && (!newest || slot.token > newest->token)) newest = &slot;
+            if ((!newest || slot.token > newest->token) && (in_acquire_jni || slot_fence_complete(slot))) newest = &slot;
         }
         if (!newest) return "";
+        if (in_acquire_jni && !slot_fence_complete(*newest)) {
+            // Phase::ready is published under frames_mutex only after the producer flushes
+            // this fence. Wait in the owner context before sampling the selected frame.
+            glWaitSync(newest->fence, 0, GL_TIMEOUT_IGNORED);
+            require(glGetError() == GL_NO_ERROR, "MPV GPU wait for flushed producer fence failed");
+            ready_server_waits.fetch_add(1, std::memory_order_relaxed);
+        }
         glDeleteSync(newest->fence); newest->fence = nullptr;
         require(glIsTexture(newest->color), "MPV shared texture is invisible in Godot context");
         newest->phase = Phase::acquired; last_acquired_token = newest->token; acquired.fetch_add(1);
@@ -1895,6 +1910,7 @@ struct Source final {
             ",\"rendered\":" + std::to_string(rendered.load()) + ",\"published\":" + std::to_string(published.load()) +
             ",\"skipped\":" + std::to_string(skipped.load()) + ",\"acquired\":" + std::to_string(acquired.load()) +
             ",\"released\":" + std::to_string(released.load()) + ",\"held_slots\":" + std::to_string(held) +
+            ",\"ready_server_waits\":" + std::to_string(ready_server_waits.load(std::memory_order_relaxed)) +
             ",\"superseded_decoder_images\":" + std::to_string(superseded_decoder_images.load()) +
             ",\"decoder_recycle_waits\":" + std::to_string(decoder_recycle_waits.load()) +
             ",\"producer_render_us\":" + std::to_string(producer_render_us.load()) +
@@ -2126,7 +2142,10 @@ Java_org_vrpassthroughplayer_plugin_MpvSourceNative_create(JNIEnv* env, jclass, 
 }
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_vrpassthroughplayer_plugin_MpvSourceNative_acquire(JNIEnv* env, jclass, jlong handle) {
-    try { return env->NewStringUTF(find(handle)->acquire_frame().c_str()); }
+    try {
+        const AcquireJniScope scope;
+        return env->NewStringUTF(find(handle)->acquire_frame().c_str());
+    }
     catch (const std::exception& failure) { error(env, failure); return nullptr; }
 }
 extern "C" JNIEXPORT jboolean JNICALL
