@@ -1,7 +1,9 @@
 > **奇遇 Dream Pro 社区适配分支说明**
->
-> 本仓库基于上游提交 `f837401c9d1094dcc566253f88c1602d1150fc31`（0.19.3）适配奇遇 Dream pro
 > 
+> 本仓库基于上游提交 `f837401c9d1094dcc566253f88c1602d1150fc31`（0.19.3）适配奇遇 Dream Pro（测试包名：`com.wapok.thru3d.qiyuopt`，需配合社区版 Monado 运行）。
+> 主要调整：启动菜单接入眼缓冲投影层单层 fast path、同 owner GL context 顺序发布，以及 MPV acquire JNI 路径的 GPU server wait 同步。具体改动、实测限制与源码边界请查看 [Releases](https://github.com/JZW5614/Thru3D-Media-Player-for-dream-pro/releases)。
+>
+> 以下为上游原版说明：
 # Thru3D Media Player
 
 [English](README.md) · [更新日志](CHANGELOG.zh-CN.md) · [English changelog](CHANGELOG.md)
