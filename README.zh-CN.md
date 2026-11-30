@@ -1,3 +1,7 @@
+> **奇遇 Dream Pro 社区适配分支说明**
+>
+> 本仓库基于上游提交 `f837401c9d1094dcc566253f88c1602d1150fc31`（0.19.3）适配奇遇 Dream pro
+> 
 # Thru3D Media Player
 
 [English](README.md) · [更新日志](CHANGELOG.zh-CN.md) · [English changelog](CHANGELOG.md)
