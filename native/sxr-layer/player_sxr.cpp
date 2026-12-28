@@ -400,6 +400,7 @@ void hooked_begin(JNIEnv *env, jclass cls, jobject activity, jobject params) {
 void hooked_end(JNIEnv *env, jclass cls) {
     camera_ends();
     original_end(env, cls);
+    forget_closed_camera();
 }
 
 void hooked_submit(JNIEnv *env, jclass cls, jobject activity, jobject params) {

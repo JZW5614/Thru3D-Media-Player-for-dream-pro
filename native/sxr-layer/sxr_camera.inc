@@ -159,19 +159,39 @@ void fail_camera(const char *why) {
 struct CameraOps { int version; void **ops; };
 struct CameraFrame { uint32_t number; uint32_t pad; uint64_t start; uint32_t exposure; uint8_t rest[0x2c]; };
 using CameraGetFrame = int (*)(void *, int *, int, int, CameraFrame *);
+using CameraCurrentFrame = int (*)(void *, int *);
 using CameraReleaseFrame = int (*)(void *, int);
-constexpr int kGetFrame = 0x58 / 8, kReleaseFrame = 0x60 / 8, kGetFrameEx = 0xc8 / 8;
+constexpr int kCurrentFrame = 0x48 / 8, kGetFrame = 0x58 / 8, kReleaseFrame = 0x60 / 8, kGetFrameEx = 0xc8 / 8;
 constexpr uint32_t kDarkExposureNs = 40000; // service.overlay.property1
+constexpr int kFrameNonBlocking = 1, kFrameExact = 1;
 CameraGetFrame real_get_frame = nullptr;
+CameraCurrentFrame real_current_frame = nullptr;
 CameraReleaseFrame real_release_frame = nullptr;
 
 // Both run on SXR's warp thread. The last bright frame stays taken until the next, to fill the gaps.
 void *held_device = nullptr;
 CameraFrame held_frame;
+int last_scanned = -1;
+std::atomic<bool> reset_frame_stats{false};
+
+// Called after SXR shuts down the camera and can no longer use its buffers.
+void forget_closed_camera() {
+    held_device = nullptr;
+    last_scanned = -1;
+}
 
 // What the cameras gave, logged every half minute: to tell from a user's log whether a flickering room comes
 // from the pictures themselves, as exposure jumping between frames, or from how they are drawn.
-struct FrameStats { int64_t since; int taken, dark, missed, swings; uint32_t low, high, last; } frame_stats = {};
+struct FrameStats {
+    int64_t since;
+    int taken, dark, missed, swings;
+    uint32_t low, high, last;
+    int recovered, lookup_failed, reused, slow_intervals;
+    int primary_errors[15], pose_reads, pose_cached, pose_degraded;
+    int scanned, scan_missing, scan_skipped, scan_bright, scan_short;
+    int block, drop, last_requested, last_newest, last_result;
+    uint64_t max_interval_ns;
+} frame_stats = {};
 
 void count_frame(const CameraFrame &frame, int number, bool held) {
     FrameStats &f = frame_stats;
@@ -180,7 +200,15 @@ void count_frame(const CameraFrame &frame, int number, bool held) {
     if (f.taken == 0 || e > f.high) f.high = e;
     if (f.last && (uint64_t(e) * 2 > uint64_t(f.last) * 3 || uint64_t(e) * 3 < uint64_t(f.last) * 2)) ++f.swings;
     f.last = e;
-    if (held && number > int(held_frame.number) + 1) f.missed += number - int(held_frame.number) - 1;
+    if (held) {
+        const int gap = number - int(held_frame.number);
+        if (gap > 0) f.missed += gap - 1;
+        if (frame.start > held_frame.start) {
+            const uint64_t interval = frame.start - held_frame.start;
+            if (interval > f.max_interval_ns) f.max_interval_ns = interval;
+            if (interval > 50000000) ++f.slow_intervals;
+        }
+    }
     ++f.taken;
 }
 
@@ -191,7 +219,18 @@ void log_frame_stats() {
     if (now - f.since < 30000) return;
     LOGI("camera: frames in %lld ms: %d taken, %d dark, %d not seen, exposure %u-%u ns, %d jumps", (long long)(now - f.since),
          f.taken, f.dark, f.missed, f.low, f.high, f.swings);
-    f = FrameStats{now};
+    LOGI("camera: cadence recovered=%d lookup_failed=%d reused=%d intervals_over_50ms=%d max_interval_ms=%.2f",
+         f.recovered, f.lookup_failed, f.reused, f.slow_intervals, f.max_interval_ns / 1e6);
+    LOGI("camera: sequence read=%d missing=%d skipped=%d bright=%d short=%d",
+         f.scanned, f.scan_missing, f.scan_skipped, f.scan_bright, f.scan_short);
+    LOGI("camera: primary block=%d drop=%d requested=%d newest=%d result=%d failures (-1 through -14, other)=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+         f.block, f.drop, f.last_requested, f.last_newest, f.last_result, f.primary_errors[0], f.primary_errors[1],
+         f.primary_errors[2], f.primary_errors[3], f.primary_errors[4], f.primary_errors[5], f.primary_errors[6],
+         f.primary_errors[7], f.primary_errors[8], f.primary_errors[9], f.primary_errors[10], f.primary_errors[11],
+         f.primary_errors[12], f.primary_errors[13], f.primary_errors[14]);
+    LOGI("camera: historic pose reads=%d cached=%d degraded=%d", f.pose_reads, f.pose_cached, f.pose_degraded);
+    f = {};
+    f.since = now;
 }
 
 int take_frame(void *device, int *number, CameraFrame *frame) {
@@ -200,31 +239,109 @@ int take_frame(void *device, int *number, CameraFrame *frame) {
     held_device = device;
     held_frame = *frame;
     held_frame.number = uint32_t(*number);
+    last_scanned = *number;
     return 0;
 }
 
+bool find_bright_frame(void *device, int *number, CameraFrame *frame, int newest, int limit) {
+    const int held_number = held_device == device ? int(held_frame.number) : -1;
+    for (int back = 0; back < limit && newest >= back; ++back) {
+        const int requested = newest - back;
+        if (requested <= held_number) break;
+        int candidate = requested;
+        if (real_get_frame(device, &candidate, kFrameNonBlocking, kFrameExact, frame) != 0) {
+            ++frame_stats.lookup_failed;
+            continue;
+        }
+        if (candidate == requested && frame->exposure != kDarkExposureNs) {
+            *number = candidate;
+            return true;
+        }
+        if (candidate != held_number) real_release_frame(device, candidate);
+    }
+    return false;
+}
+
+// Read complete buffers by frame number so a newer controller exposure cannot
+// cause GetFrame's latest-frame mode to skip an intervening room exposure.
+bool read_camera_sequence(void *device, int *number, CameraFrame *frame, int newest) {
+    constexpr int kMaxReads = 6;
+    if (newest < 0 || newest <= last_scanned) return false;
+    if (newest - last_scanned > kMaxReads) {
+        frame_stats.scan_skipped += newest - last_scanned - kMaxReads;
+        last_scanned = newest - kMaxReads;
+    }
+    CameraFrame best{};
+    int best_number = -1;
+    for (int64_t index = int64_t(last_scanned) + 1; index <= newest; ++index) {
+        int candidate = int(index);
+        CameraFrame sample{};
+        const int result = real_get_frame(device, &candidate, kFrameNonBlocking, kFrameExact, &sample);
+        // The latest slot may still be filling. Retry it on the next display refresh.
+        if (result && index == newest) break;
+        last_scanned = int(index);
+        if (result) {
+            ++frame_stats.scan_missing;
+            continue;
+        }
+        ++frame_stats.scanned;
+        if (sample.exposure == kDarkExposureNs) {
+            ++frame_stats.scan_short;
+        } else if (candidate == index && candidate > int(held_frame.number)) {
+            ++frame_stats.scan_bright;
+            if (best_number >= 0) real_release_frame(device, best_number);
+            best_number = candidate;
+            best = sample;
+            continue;
+        }
+        if (candidate != int(held_frame.number) && candidate != best_number)
+            real_release_frame(device, candidate);
+    }
+    if (best_number < 0) return false;
+    *number = best_number;
+    *frame = best;
+    const int scanned = last_scanned;
+    take_frame(device, number, frame);
+    last_scanned = scanned;
+    return true;
+}
+
 int bright_frame(void *device, int *number, int block, int drop, CameraFrame *frame) {
+    if (reset_frame_stats.exchange(false, std::memory_order_relaxed)) frame_stats = {};
     log_frame_stats();
     const bool held = held_device == device;
+    int current = -1;
+    if (held && !camera_color && real_current_frame && real_current_frame(device, &current) == 0) {
+        if (read_camera_sequence(device, number, frame, current)) return 0;
+        ++frame_stats.reused;
+        *frame = held_frame;
+        *number = int(held_frame.number);
+        return 0;
+    }
+    frame_stats.block = block;
+    frame_stats.drop = drop;
+    frame_stats.last_requested = *number;
     const int result = real_get_frame(device, number, block, drop, frame);
+    frame_stats.last_result = result;
     if (result == 0) {
-        if (held && *number == int(held_frame.number)) return 0;
-        if (frame->exposure != kDarkExposureNs) return take_frame(device, number, frame);
-        ++frame_stats.dark;
-        real_release_frame(device, *number);
-        // The bright one may have come and gone since the last refresh.
-        for (int back = 1; back <= 2; ++back) {
-            int older = *number - back;
-            if (held && older <= int(held_frame.number)) break;
-            if (real_get_frame(device, &older, 1, 1, frame) != 0) break;
-            if (frame->exposure != kDarkExposureNs) {
-                *number = older;
+        const int newest = *number;
+        frame_stats.last_newest = newest;
+        if (!held || newest > int(held_frame.number)) {
+            if (frame->exposure != kDarkExposureNs) return take_frame(device, number, frame);
+            ++frame_stats.dark;
+            real_release_frame(device, newest);
+            if (find_bright_frame(device, number, frame, newest - 1, 2)) {
+                ++frame_stats.recovered;
                 return take_frame(device, number, frame);
             }
-            real_release_frame(device, older);
+        } else if (newest != int(held_frame.number)) {
+            real_release_frame(device, newest);
         }
+    } else {
+        ++frame_stats.primary_errors[result <= -1 && result >= -14 ? -result - 1 : 14];
     }
     if (!held) return result ? result : -7;
+    ++frame_stats.reused;
     *frame = held_frame;
     *number = int(held_frame.number);
     return 0;
@@ -233,6 +350,102 @@ int bright_frame(void *device, int *number, int block, int drop, CameraFrame *fr
 int keep_frame(void *device, int number) {
     if (device == held_device && number == int(held_frame.number)) return 0;
     return real_release_frame(device, number);
+}
+
+// ABI of sxrGetHistoricHeadPose in the SXR binary checked by QiyuSxr.kt.
+struct SxrHistoricPose {
+    float rotation[4];
+    float position[3];
+    uint32_t status;
+    uint64_t pose_time, raw_time;
+    double predicted_ms;
+};
+static_assert(sizeof(SxrHistoricPose) == 56);
+using HistoricPose = SxrHistoricPose (*)(uint64_t);
+using CameraUpdate = int (*)(void *);
+HistoricPose real_historic_pose = nullptr;
+CameraUpdate real_camera_update = nullptr;
+
+// SXR may upload the same exposure for several display refreshes. Its history
+// lookup can return a different result as that exposure ages out of QVR's ring.
+// Keep the capture pose for that exposure while SXR updates the display pose.
+struct CapturePose {
+    uint64_t timestamp;
+    SxrHistoricPose pose;
+};
+thread_local struct {
+    void *device;
+    uint64_t exposure_start;
+    CapturePose samples[3];
+    bool active;
+} capture_pose;
+
+int update_camera_pose(void *manager) {
+    capture_pose.active = manager == (const volatile void *)camera_manager &&
+                          !camera_color.load(std::memory_order_relaxed);
+    const int result = real_camera_update(manager);
+    capture_pose.active = false;
+    return result;
+}
+
+SxrHistoricPose historic_camera_pose(uint64_t timestamp) {
+    if (!capture_pose.active || !held_device || !held_frame.start || !timestamp)
+        return real_historic_pose(timestamp);
+
+    const uint64_t start = held_frame.start;
+    const uint64_t distance = timestamp > start ? timestamp - start : start - timestamp;
+    if (distance > 50000000) return real_historic_pose(timestamp);
+    if (capture_pose.device != held_device || capture_pose.exposure_start != start) {
+        capture_pose.device = held_device;
+        capture_pose.exposure_start = start;
+        for (auto &sample : capture_pose.samples) sample.timestamp = 0;
+    }
+    for (const auto &sample : capture_pose.samples) {
+        if (sample.timestamp == timestamp) {
+            ++frame_stats.pose_cached;
+            return sample.pose;
+        }
+    }
+
+    const SxrHistoricPose pose = real_historic_pose(timestamp);
+    ++frame_stats.pose_reads;
+    float norm = 0;
+    for (float value : pose.rotation) norm += value * value;
+    if (pose.status != 3 || !pose.pose_time || !(norm > 0.99f && norm < 1.01f)) {
+        ++frame_stats.pose_degraded;
+        return pose;
+    }
+    for (auto &sample : capture_pose.samples) {
+        if (!sample.timestamp) {
+            sample = {timestamp, pose};
+            break;
+        }
+    }
+    return pose;
+}
+
+void hook_capture_pose() {
+    if (real_camera_update) return;
+    auto base = (uint8_t *)camera_enable - 0x16d760;
+    auto update_slot = (void **)(base + 0x161d08);
+    auto historic_slot = (void **)(base + 0x162800);
+    if (*update_slot != base + 0xb0dd0 || *historic_slot != base + 0x72294) {
+        LOGE("camera: unexpected SXR capture pose entries");
+        return;
+    }
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    const uintptr_t first = uintptr_t(update_slot) & ~(page - 1);
+    const size_t length = (uintptr_t(historic_slot) & ~(page - 1)) + page - first;
+    if (mprotect((void *)first, length, PROT_READ | PROT_WRITE)) {
+        LOGE("camera: cannot reach SXR capture pose entries");
+        return;
+    }
+    real_camera_update = (CameraUpdate)*update_slot;
+    real_historic_pose = (HistoricPose)*historic_slot;
+    *historic_slot = (void *)historic_camera_pose;
+    *update_slot = (void *)update_camera_pose;
+    mprotect((void *)first, length, PROT_READ);
+    LOGI("camera: keep historic pose for reused exposures");
 }
 
 // SXR maps the cameras to the eyes before the first picture. It takes both to be placed in the same axes,
@@ -295,8 +508,9 @@ void unwrap_camera(int64_t now) {
         if (!entry || entry[2] != *(void **)(helper + 0x10)) return;
         auto real = (CameraOps *)entry[1];
         real_get_frame = (CameraGetFrame)real->ops[kGetFrame];
+        real_current_frame = (CameraCurrentFrame)real->ops[kCurrentFrame];
         real_release_frame = (CameraReleaseFrame)real->ops[kReleaseFrame];
-        held_device = nullptr;
+        forget_closed_camera();
         wrapper->ops[kReleaseFrame] = (void *)keep_frame;
         wrapper->ops[kGetFrame] = (void *)bright_frame;
         if (real->version >= 8) wrapper->ops[kGetFrameEx] = real->ops[kGetFrameEx];
@@ -329,6 +543,7 @@ bool close_color(int64_t now) {
     // SvrCameraManager::Shutdown also deletes GL objects by name, here without a context to find others in.
     if (eglGetCurrentContext() != EGL_NO_CONTEXT) { fail_camera("cannot close the colour cameras"); return false; }
     ((void (*)(volatile void *))(camera_enable - 0x16d760 + 0xb2d90))(camera_manager);
+    forget_closed_camera();
     return true;
 }
 
@@ -385,11 +600,12 @@ bool camera_shows(bool wanted) {
             camera_manager[kCameraInitialized] = 0;
             use_color(color_wanted && !color_failed);
         }
+        if (!camera_color) hook_capture_pose();
         camera_manager[kCameraOk] = 0;
+        reset_frame_stats.store(true, std::memory_order_relaxed);
         camera_enable[0] = 1;
         camera_waiting_since = now;
         projection_logged = centre_logged = false;
-        frame_stats = {};
         LOGI("camera: turned on, color=%d", camera_color.load());
         return false;
     }
